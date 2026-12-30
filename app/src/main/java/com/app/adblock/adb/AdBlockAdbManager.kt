@@ -283,12 +283,15 @@ class AdBlockAdbManager private constructor(
         }
 
         val marker = "__ADBLOCK_DONE__"
+        // Split marker with shell quotes so interactive PTY echo of the input command
+        // NEVER prematurely matches `marker` before commands finish executing!
         val script = buildString {
+            append("stty -echo 2>/dev/null\n")
             commands.forEach { cmd ->
                 append(cmd.trim())
                 append('\n')
             }
-            append("echo ").append(marker).append('\n')
+            append("echo \"__ADBLOCK\"\"_DONE__\"\n")
             append("exit\n")
         }
 
@@ -375,10 +378,10 @@ class AdBlockAdbManager private constructor(
         val cmd = if (disabled) {
             // Try pm disable-user first; on MIUI/HyperOS protected adware (e.g. com.miui.analytics),
             // Shell gets SecurityException, so automatically fall back to reversible pm uninstall -k --user 0.
-            "(pm disable-user --user 0 $packageName 2>&1 || pm uninstall -k --user 0 $packageName 2>&1) && echo __OK__ || echo __FAIL__"
+            "(pm disable-user --user 0 $packageName 2>&1 || pm uninstall -k --user 0 $packageName 2>&1) && echo \"__O\"\"K__\" || echo \"__FA\"\"IL__\""
         } else {
             // Reversibly restore BOTH pm uninstall -k --user 0 and pm disable-user packages
-            "cmd package install-existing $packageName >/dev/null 2>&1; pm enable $packageName 2>&1 && echo __OK__ || echo __FAIL__"
+            "cmd package install-existing $packageName >/dev/null 2>&1; pm enable $packageName 2>&1 && echo \"__O\"\"K__\" || echo \"__FA\"\"IL__\""
         }
         return runShell(listOf(cmd)).mapCatching { out ->
             val ok = out.contains("__OK__") ||

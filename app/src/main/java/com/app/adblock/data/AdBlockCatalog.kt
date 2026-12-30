@@ -126,14 +126,20 @@ object AdBlockCatalog {
     fun inspectPackages(context: Context, disabledSnapshot: Set<String> = emptySet()): List<AdwarePackageInfo> {
         val pm = context.packageManager
         val list = baseCandidates().map { pkg ->
-            val info = runCatching { pm.getApplicationInfo(pkg.packageName, 0) }.getOrNull()
-            val installed = info != null
-            val disabled = disabledSnapshot.contains(pkg.packageName) || (info != null && !info.enabled)
-            pkg.copy(installed = installed, disabled = disabled)
+            val activeInfo = runCatching { pm.getApplicationInfo(pkg.packageName, 0) }.getOrNull()
+            @Suppress("DEPRECATION")
+            val anyInfo = activeInfo ?: runCatching {
+                pm.getApplicationInfo(pkg.packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
+            }.getOrNull()
+            val present = anyInfo != null
+            val blocked = disabledSnapshot.contains(pkg.packageName) ||
+                (activeInfo != null && !activeInfo.enabled) ||
+                (activeInfo == null && anyInfo != null)
+            pkg.copy(installed = present, disabled = blocked)
         }
-        // Show installed packages first, but keep catalog visible if none detected on generic devices
-        val installedOnly = list.filter { it.installed }
-        return if (installedOnly.isNotEmpty()) installedOnly else list
+        // Show packages present on this device (active, disabled, or uninstalled for user 0)
+        val presentOnly = list.filter { it.installed }
+        return if (presentOnly.isNotEmpty()) presentOnly else list
     }
 
     fun resolveAppLabel(context: Context, packageName: String): String {

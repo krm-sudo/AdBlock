@@ -373,11 +373,22 @@ class AdBlockAdbManager private constructor(
 
     suspend fun setPackageDisabled(packageName: String, disabled: Boolean): Result<Unit> {
         val cmd = if (disabled) {
-            "pm disable-user --user 0 $packageName"
+            // Try pm disable-user first; on MIUI/HyperOS protected adware (e.g. com.miui.analytics),
+            // Shell gets SecurityException, so automatically fall back to reversible pm uninstall -k --user 0.
+            "(pm disable-user --user 0 $packageName 2>&1 || pm uninstall -k --user 0 $packageName 2>&1) && echo __OK__ || echo __FAIL__"
         } else {
-            "pm enable $packageName"
+            // Reversibly restore BOTH pm uninstall -k --user 0 and pm disable-user packages
+            "cmd package install-existing $packageName >/dev/null 2>&1; pm enable $packageName 2>&1 && echo __OK__ || echo __FAIL__"
         }
-        return runShell(listOf(cmd)).map { Unit }
+        return runShell(listOf(cmd)).mapCatching { out ->
+            val ok = out.contains("__OK__") ||
+                out.contains("Success", ignoreCase = true) ||
+                out.contains("new state: disabled", ignoreCase = true) ||
+                out.contains("new state: enabled", ignoreCase = true)
+            if (!ok) {
+                throw IllegalStateException("Sistem menolak perubahan paket ini")
+            }
+        }
     }
 
     suspend fun applyFullProtection(packages: List<String>): Result<Unit> {
@@ -386,7 +397,7 @@ class AdBlockAdbManager private constructor(
             "settings put global private_dns_specifier ${AdBlockCatalog.PRIVATE_DNS_HOST}"
         )
         packages.forEach { pkg ->
-            cmds.add("pm disable-user --user 0 $pkg >/dev/null 2>&1")
+            cmds.add("pm disable-user --user 0 $pkg >/dev/null 2>&1 || pm uninstall -k --user 0 $pkg >/dev/null 2>&1")
         }
         return runShell(cmds).map { Unit }
     }
@@ -397,7 +408,7 @@ class AdBlockAdbManager private constructor(
             "settings delete global private_dns_specifier"
         )
         packages.forEach { pkg ->
-            cmds.add("pm enable $pkg >/dev/null 2>&1")
+            cmds.add("cmd package install-existing $pkg >/dev/null 2>&1; pm enable $pkg >/dev/null 2>&1")
         }
         return runShell(cmds).map { Unit }
     }

@@ -285,8 +285,7 @@ fun AdBlockScreen(
                 isBusy = false
                 busyMessage = ""
                 if (res.isSuccess) {
-                    dnsEnabled = turnOn
-                    packages = packages.map { it.copy(disabled = turnOn) }
+                    refreshLocalState()
                     showMessage(
                         if (turnOn) "HP sekarang bersih dari iklan secara permanen!"
                         else "Semua pengaturan dipulihkan ke bawaan HP."
@@ -334,10 +333,8 @@ fun AdBlockScreen(
                 isBusy = false
                 busyMessage = ""
                 if (res.isSuccess) {
-                    packages = packages.map {
-                        if (it.packageName == pkgName) it.copy(disabled = disable) else it
-                    }
-                    showMessage(if (disable) "Paket dinonaktifkan" else "Paket dipulihkan")
+                    refreshLocalState()
+                    showMessage(if (disable) "Paket dinonaktifkan permanen" else "Paket dipulihkan")
                 } else {
                     showMessage(res.exceptionOrNull()?.message ?: "Gagal mengubah paket")
                 }

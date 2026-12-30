@@ -328,6 +328,26 @@ class AdBlockAdbManager private constructor(
         }
     }
 
+    fun isDeveloperOptionsEnabled(): Boolean {
+        return runCatching {
+            Settings.Global.getInt(
+                appContext.contentResolver,
+                Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
+                0
+            ) == 1
+        }.getOrDefault(false)
+    }
+
+    fun isWirelessDebuggingEnabled(): Boolean {
+        return runCatching {
+            Settings.Global.getInt(
+                appContext.contentResolver,
+                "adb_wifi_enabled",
+                0
+            ) == 1
+        }.getOrDefault(false)
+    }
+
     fun isPrivateDnsActive(): Boolean {
         return runCatching {
             val mode = Settings.Global.getString(appContext.contentResolver, "private_dns_mode")

@@ -1,6 +1,8 @@
 package com.app.adblock.ui.screens
 
+import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -50,11 +52,12 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.LayersClear
-import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -71,8 +74,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -85,7 +90,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
@@ -99,6 +103,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.app.adblock.R
 import com.app.adblock.adb.AdBlockAdbManager
 import com.app.adblock.adb.AdbPairService
@@ -112,8 +119,47 @@ import kotlin.math.sin
 
 private enum class ActiveSheet {
     PAIR,
+    ENABLE_WIRELESS,
     PACKAGES,
     OVERLAYS
+}
+
+private const val EXTRA_FRAGMENT_ARG_KEY = ":settings:fragment_args_key"
+private const val EXTRA_SHOW_FRAGMENT_ARGS = ":settings:show_fragment_args"
+private const val KEY_WIRELESS_DEBUGGING = "toggle_adb_wireless"
+
+/**
+ * Opens Developer Options scrolled directly to & highlighting "Wireless debugging" / "Proses debug nirkabel".
+ * If Developer Options is not yet enabled, falls back to About Phone with Build Number highlighted.
+ */
+private fun openWirelessDebuggingHighlighted(context: Context, devOptionsEnabled: Boolean) {
+    if (devOptionsEnabled) {
+        val args = Bundle().apply {
+            putString(EXTRA_FRAGMENT_ARG_KEY, KEY_WIRELESS_DEBUGGING)
+        }
+        val intent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+            putExtra(EXTRA_FRAGMENT_ARG_KEY, KEY_WIRELESS_DEBUGGING)
+            putExtra(EXTRA_SHOW_FRAGMENT_ARGS, args)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(intent) }.isSuccess) return
+    }
+
+    val aboutArgs = Bundle().apply {
+        putString(EXTRA_FRAGMENT_ARG_KEY, "build_number")
+    }
+    val aboutIntent = Intent(Settings.ACTION_DEVICE_INFO_SETTINGS).apply {
+        putExtra(EXTRA_FRAGMENT_ARG_KEY, "build_number")
+        putExtra(EXTRA_SHOW_FRAGMENT_ARGS, aboutArgs)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    if (runCatching { context.startActivity(aboutIntent) }.isSuccess) return
+
+    runCatching {
+        context.startActivity(
+            Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -122,6 +168,7 @@ fun AdBlockScreen(
     onRequestNotificationPermission: (onGranted: () -> Unit) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -130,29 +177,24 @@ fun AdBlockScreen(
     val pairState by AdbPairService.state.collectAsState()
 
     var dnsEnabled by remember { mutableStateOf(adb.isPrivateDnsActive()) }
+    var wirelessDebugOn by remember { mutableStateOf(adb.isWirelessDebuggingEnabled()) }
+    var devOptionsOn by remember { mutableStateOf(adb.isDeveloperOptionsEnabled()) }
     var packages by remember { mutableStateOf(AdBlockCatalog.inspectPackages(context)) }
     var overlays by remember { mutableStateOf<List<OverlayAppInfo>>(emptyList()) }
     var overlaysScanned by remember { mutableStateOf(false) }
     var isBusy by remember { mutableStateOf(false) }
     var busyMessage by remember { mutableStateOf("") }
     var activeSheet by remember { mutableStateOf<ActiveSheet?>(null) }
+    var showTurnOffConfirm by remember { mutableStateOf(false) }
+    var pendingActionAfterReady by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val disabledCount = packages.count { it.disabled }
     val isProtected = dnsEnabled || disabledCount > 0
 
-    // Auto-close Pair sheet & refresh on successful notification pairing
-    LaunchedEffect(pairState.phase) {
-        if (pairState.phase == PairPhase.SUCCESS) {
-            snackbarHostState.showSnackbar("Berhasil! AdBlock sudah terhubung.")
-            if (activeSheet == ActiveSheet.PAIR) {
-                activeSheet = null
-            }
-            AdbPairService.clearResult()
-        }
-    }
-
     fun refreshLocalState() {
         dnsEnabled = adb.isPrivateDnsActive()
+        wirelessDebugOn = adb.isWirelessDebuggingEnabled()
+        devOptionsOn = adb.isDeveloperOptionsEnabled()
         packages = AdBlockCatalog.inspectPackages(context)
     }
 
@@ -162,118 +204,165 @@ fun AdBlockScreen(
         }
     }
 
-    fun launchPairingNotification() {
-        onRequestNotificationPermission {
-            AdbPairService.start(context)
-            showMessage("Notifikasi pairing aktif. Buka Debug nirkabel.")
+    // Auto-detect when user returns from Developer Options after flipping Wireless Debugging ON
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshLocalState()
+                val readyNow = adb.state.value.paired && adb.isWirelessDebuggingEnabled()
+                if (readyNow && pendingActionAfterReady != null) {
+                    val action = pendingActionAfterReady
+                    pendingActionAfterReady = null
+                    if (activeSheet == ActiveSheet.ENABLE_WIRELESS || activeSheet == ActiveSheet.PAIR) {
+                        activeSheet = null
+                    }
+                    action?.invoke()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Auto-resume pending action immediately once notification pairing succeeds
+    LaunchedEffect(pairState.phase) {
+        if (pairState.phase == PairPhase.SUCCESS) {
+            refreshLocalState()
+            if (activeSheet == ActiveSheet.PAIR) {
+                activeSheet = null
+            }
+            AdbPairService.clearResult()
+            val action = pendingActionAfterReady
+            pendingActionAfterReady = null
+            if (action != null) {
+                action.invoke()
+            } else {
+                snackbarHostState.showSnackbar("Berhasil! AdBlock siap digunakan.")
+            }
         }
     }
 
-    fun openDeveloperSettings() {
-        val intent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /**
+     * Checks if ADB is ready to run a command.
+     * - If not paired yet -> opens 1-tap Pair sheet.
+     * - If paired, but Wireless Debugging turned OFF (e.g. after phone restart) -> opens 1-tap Enable Wireless sheet
+     *   that highlights the exact switch in Developer Options and auto-runs the action when returning.
+     */
+    fun ensureAdbReady(onReady: () -> Unit) {
+        refreshLocalState()
+        if (!adbState.paired) {
+            pendingActionAfterReady = onReady
+            activeSheet = ActiveSheet.PAIR
+            return
         }
-        val started = runCatching { context.startActivity(intent) }.isSuccess
-        if (!started) {
-            runCatching {
-                context.startActivity(
-                    Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            }
+        if (!adb.isWirelessDebuggingEnabled()) {
+            pendingActionAfterReady = onReady
+            activeSheet = ActiveSheet.ENABLE_WIRELESS
+            return
+        }
+        onReady()
+    }
+
+    /**
+     * Single-tap all-in-one setup for first-time pairing:
+     * Requests notification permission -> starts pairing notification -> jumps straight to highlighted Wireless Debugging.
+     */
+    fun startOneTapPairingAndOpenSettings() {
+        onRequestNotificationPermission {
+            AdbPairService.start(context)
+            openWirelessDebuggingHighlighted(context, adb.isDeveloperOptionsEnabled())
         }
     }
 
     fun runFullToggle(turnOn: Boolean) {
         if (isBusy) return
-        if (!adbState.paired) {
-            activeSheet = ActiveSheet.PAIR
-            return
-        }
-        scope.launch {
-            isBusy = true
-            busyMessage = if (turnOn) "Mengaktifkan perlindungan…" else "Memulihkan bawaan HP…"
-            val pkgIds = packages.map { it.packageName }
-            val res = if (turnOn) adb.applyFullProtection(pkgIds) else adb.restoreAll(pkgIds)
-            isBusy = false
-            busyMessage = ""
-            if (res.isSuccess) {
-                dnsEnabled = turnOn
-                packages = packages.map { it.copy(disabled = turnOn) }
-                showMessage(
-                    if (turnOn) "HP sekarang bersih dari iklan secara permanen!"
-                    else "Semua pengaturan dipulihkan ke bawaan HP."
-                )
-            } else {
-                showMessage(res.exceptionOrNull()?.message ?: "Gagal. Pastikan Debug nirkabel aktif.")
+        ensureAdbReady {
+            scope.launch {
+                isBusy = true
+                busyMessage = if (turnOn) "Mengaktifkan perlindungan…" else "Memulihkan bawaan HP…"
+                val pkgIds = packages.map { it.packageName }
+                val res = if (turnOn) adb.applyFullProtection(pkgIds) else adb.restoreAll(pkgIds)
+                isBusy = false
+                busyMessage = ""
+                if (res.isSuccess) {
+                    dnsEnabled = turnOn
+                    packages = packages.map { it.copy(disabled = turnOn) }
+                    showMessage(
+                        if (turnOn) "HP sekarang bersih dari iklan secara permanen!"
+                        else "Semua pengaturan dipulihkan ke bawaan HP."
+                    )
+                } else {
+                    refreshLocalState()
+                    if (!adb.isWirelessDebuggingEnabled()) {
+                        pendingActionAfterReady = { runFullToggle(turnOn) }
+                        activeSheet = ActiveSheet.ENABLE_WIRELESS
+                    } else {
+                        showMessage(res.exceptionOrNull()?.message ?: "Gagal menghubungkan. Coba lagi ya.")
+                    }
+                }
             }
         }
     }
 
     fun toggleDns() {
         if (isBusy) return
-        if (!adbState.paired) {
-            activeSheet = ActiveSheet.PAIR
-            return
-        }
         val target = !dnsEnabled
-        scope.launch {
-            isBusy = true
-            busyMessage = if (target) "Mengaktifkan DNS Anti-Iklan…" else "Mengembalikan DNS…"
-            val res = adb.setPrivateDns(target)
-            isBusy = false
-            busyMessage = ""
-            if (res.isSuccess) {
-                dnsEnabled = target
-                showMessage(if (target) "DNS Anti-Iklan aktif permanen" else "DNS kembali otomatis")
-            } else {
-                showMessage(res.exceptionOrNull()?.message ?: "Gagal mengubah DNS")
+        ensureAdbReady {
+            scope.launch {
+                isBusy = true
+                busyMessage = if (target) "Mengaktifkan DNS Anti-Iklan…" else "Mengembalikan DNS…"
+                val res = adb.setPrivateDns(target)
+                isBusy = false
+                busyMessage = ""
+                if (res.isSuccess) {
+                    dnsEnabled = target
+                    showMessage(if (target) "DNS Anti-Iklan aktif permanen" else "DNS kembali otomatis")
+                } else {
+                    showMessage(res.exceptionOrNull()?.message ?: "Gagal mengubah DNS")
+                }
             }
         }
     }
 
     fun toggleSinglePackage(pkgName: String, disable: Boolean) {
         if (isBusy) return
-        if (!adbState.paired) {
-            activeSheet = ActiveSheet.PAIR
-            return
-        }
-        scope.launch {
-            isBusy = true
-            busyMessage = if (disable) "Menonaktifkan paket…" else "Memulihkan paket…"
-            val res = adb.setPackageDisabled(pkgName, disable)
-            isBusy = false
-            busyMessage = ""
-            if (res.isSuccess) {
-                packages = packages.map {
-                    if (it.packageName == pkgName) it.copy(disabled = disable) else it
+        ensureAdbReady {
+            scope.launch {
+                isBusy = true
+                busyMessage = if (disable) "Menonaktifkan paket…" else "Memulihkan paket…"
+                val res = adb.setPackageDisabled(pkgName, disable)
+                isBusy = false
+                busyMessage = ""
+                if (res.isSuccess) {
+                    packages = packages.map {
+                        if (it.packageName == pkgName) it.copy(disabled = disable) else it
+                    }
+                    showMessage(if (disable) "Paket dinonaktifkan" else "Paket dipulihkan")
+                } else {
+                    showMessage(res.exceptionOrNull()?.message ?: "Gagal mengubah paket")
                 }
-                showMessage(if (disable) "Paket dinonaktifkan" else "Paket dipulihkan")
-            } else {
-                showMessage(res.exceptionOrNull()?.message ?: "Gagal mengubah paket")
             }
         }
     }
 
     fun runOverlayScan() {
         if (isBusy) return
-        if (!adbState.paired) {
-            activeSheet = ActiveSheet.PAIR
-            return
-        }
-        scope.launch {
-            isBusy = true
-            busyMessage = "Mencari aplikasi overlay…"
-            val res = adb.scanOverlayApps()
-            isBusy = false
-            busyMessage = ""
-            if (res.isSuccess) {
-                overlays = res.getOrDefault(emptyList())
-                overlaysScanned = true
-                if (overlays.isEmpty()) {
-                    showMessage("Bersih! Tidak ada aplikasi overlay mencurigakan.")
+        ensureAdbReady {
+            scope.launch {
+                isBusy = true
+                busyMessage = "Mencari aplikasi overlay…"
+                val res = adb.scanOverlayApps()
+                isBusy = false
+                busyMessage = ""
+                if (res.isSuccess) {
+                    overlays = res.getOrDefault(emptyList())
+                    overlaysScanned = true
+                    if (overlays.isEmpty()) {
+                        showMessage("Bersih! Tidak ada aplikasi overlay mencurigakan.")
+                    }
+                } else {
+                    showMessage(res.exceptionOrNull()?.message ?: "Gagal memindai overlay")
                 }
-            } else {
-                showMessage(res.exceptionOrNull()?.message ?: "Gagal memindai overlay")
             }
         }
     }
@@ -308,7 +397,7 @@ fun AdBlockScreen(
                             .clip(RoundedCornerShape(12.dp))
                             .border(
                                 width = 1.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
                                 shape = RoundedCornerShape(12.dp)
                             )
                     ) {
@@ -340,20 +429,24 @@ fun AdBlockScreen(
                 }
 
                 // Compact ADB Status Pill
-                val chipBg = if (adbState.paired) {
-                    MaterialTheme.colorScheme.secondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.tertiaryContainer
+                val chipReady = adbState.paired && wirelessDebugOn
+                val chipBg = when {
+                    chipReady -> MaterialTheme.colorScheme.primaryContainer
+                    adbState.paired -> MaterialTheme.colorScheme.secondaryContainer
+                    else -> MaterialTheme.colorScheme.tertiaryContainer
                 }
-                val chipFg = if (adbState.paired) {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onTertiaryContainer
+                val chipFg = when {
+                    chipReady -> MaterialTheme.colorScheme.onPrimaryContainer
+                    adbState.paired -> MaterialTheme.colorScheme.onSecondaryContainer
+                    else -> MaterialTheme.colorScheme.onTertiaryContainer
                 }
                 Surface(
                     shape = CircleShape,
                     color = chipBg,
-                    onClick = { activeSheet = ActiveSheet.PAIR }
+                    onClick = {
+                        refreshLocalState()
+                        activeSheet = if (!adbState.paired) ActiveSheet.PAIR else ActiveSheet.ENABLE_WIRELESS
+                    }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -365,11 +458,19 @@ fun AdBlockScreen(
                                 .size(7.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (adbState.paired) Color(0xFF10B981) else chipFg
+                                    when {
+                                        chipReady -> Color(0xFF0F766E)
+                                        adbState.paired -> Color(0xFF059669)
+                                        else -> chipFg
+                                    }
                                 )
                         )
                         Text(
-                            text = if (adbState.paired) "ADB Siap" else "Belum Siap",
+                            text = when {
+                                chipReady -> "ADB Aktif"
+                                adbState.paired -> "ADB Siap"
+                                else -> "Setup"
+                            },
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = chipFg
                         )
@@ -387,7 +488,13 @@ fun AdBlockScreen(
                 HeroProtectionButton(
                     isProtected = isProtected,
                     isBusy = isBusy,
-                    onClick = { runFullToggle(!isProtected) }
+                    onClick = {
+                        if (isProtected) {
+                            showTurnOffConfirm = true
+                        } else {
+                            runFullToggle(true)
+                        }
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -529,7 +636,7 @@ fun AdBlockScreen(
                         },
                         onClick = {
                             activeSheet = ActiveSheet.OVERLAYS
-                            if (!overlaysScanned && adbState.paired) {
+                            if (!overlaysScanned && adbState.paired && wirelessDebugOn) {
                                 runOverlayScan()
                             }
                         },
@@ -588,7 +695,7 @@ fun AdBlockScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        text = "Tanpa VPN berjalan di latar belakang & tidak boros baterai. Semua perubahan bisa dipulihkan kapan saja.",
+                        text = "Tanpa VPN di latar belakang & tetap aktif walau HP di-restart. Semua perubahan bisa dipulihkan kapan saja.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -597,13 +704,50 @@ fun AdBlockScreen(
         }
     }
 
+    // Friendly guard so parents don't accidentally turn off AdBlock
+    if (showTurnOffConfirm) {
+        AlertDialog(
+            onDismissRequest = { showTurnOffConfirm = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+            title = {
+                Text(
+                    text = "Matikan AdBlock?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text("Iklan bawaan dan DNS akan dikembalikan seperti semula. Kamu bisa mengaktifkannya lagi kapan saja.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showTurnOffConfirm = false
+                        runFullToggle(false)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Matikan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTurnOffConfirm = false }) {
+                    Text("Tetap Aktif")
+                }
+            }
+        )
+    }
+
     // Modal Bottom Sheets
     when (activeSheet) {
+        // Case A: First-time 1-tap pairing (auto-starts notification + opens highlighted Wireless Debugging)
         ActiveSheet.PAIR -> {
             ModalBottomSheet(
                 onDismissRequest = { activeSheet = null },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
             ) {
                 Column(
@@ -619,12 +763,15 @@ fun AdBlockScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Pairing cukup lewat notifikasi. Tidak perlu PC, Shizuku, atau split-screen.",
+                        text = if (devOptionsOn) {
+                            "Ketuk tombol di bawah—notifikasi langsung siap dan pengaturan Debug nirkabel otomatis disorot."
+                        } else {
+                            "Aktifkan Opsi Pengembang dulu (ketuk Nomor Versi / Build 7×), lalu kembali ke sini."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    // Step card 1
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -634,12 +781,11 @@ fun AdBlockScreen(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            StepLine("1", "Ketuk Mulai Pairing agar notifikasi siap.")
-                            StepLine("2", "Buka Debug nirkabel → Pasangkan dengan kode, lalu ketik 6 angka di notifikasi.")
+                            StepLine("1", "Nyalakan tombol Debug nirkabel yang otomatis disorot.")
+                            StepLine("2", "Ketuk \"Pasangkan dengan kode\", lalu ketik 6 angkanya di notifikasi atas.")
                         }
                     }
 
-                    // Live clean notification status pill
                     if (pairState.phase != PairPhase.IDLE) {
                         val isError = pairState.phase == PairPhase.FAILED
                         val isSuccess = pairState.phase == PairPhase.SUCCESS
@@ -647,8 +793,8 @@ fun AdBlockScreen(
                             shape = RoundedCornerShape(16.dp),
                             color = when {
                                 isError -> MaterialTheme.colorScheme.errorContainer
-                                isSuccess -> MaterialTheme.colorScheme.secondaryContainer
-                                else -> MaterialTheme.colorScheme.primaryContainer
+                                isSuccess -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -668,47 +814,121 @@ fun AdBlockScreen(
                                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = when {
                                         isError -> MaterialTheme.colorScheme.onErrorContainer
-                                        isSuccess -> MaterialTheme.colorScheme.onSecondaryContainer
-                                        else -> MaterialTheme.colorScheme.onPrimaryContainer
+                                        isSuccess -> MaterialTheme.colorScheme.onPrimaryContainer
+                                        else -> MaterialTheme.colorScheme.onSecondaryContainer
                                     }
                                 )
                             }
                         }
                     }
 
+                    // Single 1-tap primary CTA: starts notification + opens highlighted Developer Options!
                     Button(
-                        onClick = { launchPairingNotification() },
+                        onClick = { startOneTapPairingAndOpenSettings() },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp),
+                            .height(54.dp),
                         shape = CircleShape
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.NotificationsActive,
+                            imageVector = Icons.Rounded.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Mulai Pairing via Notifikasi",
+                            text = "Mulai & Buka Pengaturan",
                             fontWeight = FontWeight.Bold
                         )
                     }
+                }
+            }
+        }
 
-                    FilledTonalButton(
-                        onClick = { openDeveloperSettings() },
+        // Case B: Already paired, but Wireless Debugging turned OFF (e.g. after reboot) -> 1-tap highlighted jump + auto-resume!
+        ActiveSheet.ENABLE_WIRELESS -> {
+            ModalBottomSheet(
+                onDismissRequest = { activeSheet = null },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiTethering,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Nyalakan Debug Nirkabel",
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Cuma sebentar untuk menerapkan perubahan",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            StepLine("1", "Ketuk tombol di bawah—menu Debug nirkabel akan langsung disorot.")
+                            StepLine("2", "Geser tombolnya ke ON, lalu tekan Kembali. AdBlock otomatis jalan sendiri.")
+                        }
+                    }
+
+                    Button(
+                        onClick = { openWirelessDebuggingHighlighted(context, devOptionsOn) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp),
+                            .height(54.dp),
                         shape = CircleShape
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Settings,
+                            imageVector = Icons.Rounded.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "Buka Opsi Pengembang", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = "Buka & Sorot Debug Nirkabel",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    TextButton(
+                        onClick = { activeSheet = ActiveSheet.PAIR },
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Text("Perlu pasangkan ulang kode?")
                     }
                 }
             }
@@ -718,7 +938,7 @@ fun AdBlockScreen(
             ModalBottomSheet(
                 onDismissRequest = { activeSheet = null },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
             ) {
                 Column(
@@ -805,26 +1025,7 @@ fun AdBlockScreen(
                             Text("Pulihkan semua")
                         }
                         Button(
-                            onClick = {
-                                if (!adbState.paired) {
-                                    activeSheet = ActiveSheet.PAIR
-                                } else {
-                                    scope.launch {
-                                        isBusy = true
-                                        busyMessage = "Menonaktifkan semua paket…"
-                                        val res = adb.applyFullProtection(packages.map { it.packageName })
-                                        isBusy = false
-                                        busyMessage = ""
-                                        if (res.isSuccess) {
-                                            dnsEnabled = true
-                                            packages = packages.map { it.copy(disabled = true) }
-                                            showMessage("Semua paket iklan dinonaktifkan")
-                                        } else {
-                                            showMessage(res.exceptionOrNull()?.message ?: "Gagal")
-                                        }
-                                    }
-                                }
-                            },
+                            onClick = { runFullToggle(true) },
                             modifier = Modifier.weight(1f),
                             shape = CircleShape,
                             enabled = !isBusy
@@ -840,7 +1041,7 @@ fun AdBlockScreen(
             ModalBottomSheet(
                 onDismissRequest = { activeSheet = null },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
             ) {
                 Column(
@@ -937,19 +1138,21 @@ fun AdBlockScreen(
                                         }
                                         Button(
                                             onClick = {
-                                                scope.launch {
-                                                    val targetAllow = !app.allowed
-                                                    val res = adb.setOverlayAllowed(app.packageName, targetAllow)
-                                                    if (res.isSuccess) {
-                                                        overlays = overlays.map {
-                                                            if (it.packageName == app.packageName) it.copy(allowed = targetAllow) else it
+                                                ensureAdbReady {
+                                                    scope.launch {
+                                                        val targetAllow = !app.allowed
+                                                        val res = adb.setOverlayAllowed(app.packageName, targetAllow)
+                                                        if (res.isSuccess) {
+                                                            overlays = overlays.map {
+                                                                if (it.packageName == app.packageName) it.copy(allowed = targetAllow) else it
+                                                            }
+                                                            showMessage(
+                                                                if (targetAllow) "Izin ${app.label} dikembalikan"
+                                                                else "Overlay ${app.label} dimatikan"
+                                                            )
+                                                        } else {
+                                                            showMessage(res.exceptionOrNull()?.message ?: "Gagal")
                                                         }
-                                                        showMessage(
-                                                            if (targetAllow) "Izin ${app.label} dikembalikan"
-                                                            else "Overlay ${app.label} dimatikan"
-                                                        )
-                                                    } else {
-                                                        showMessage(res.exceptionOrNull()?.message ?: "Gagal")
                                                     }
                                                 }
                                             },
@@ -1050,7 +1253,6 @@ private fun HeroProtectionButton(
         Box(
             modifier = Modifier
                 .size(172.dp)
-                .clip(CircleShape)
                 .clickable(
                     interactionSource = interactionSource,
                     indication = null,
@@ -1077,7 +1279,7 @@ private fun HeroProtectionButton(
             } else {
                 Box(
                     modifier = Modifier
-                        .size(152.dp)
+                        .size(156.dp)
                         .clip(RoundedCornerShape(44.dp))
                         .background(offBg)
                         .border(1.5.dp, offBorder, RoundedCornerShape(44.dp))
@@ -1142,7 +1344,7 @@ private fun StatusPill(label: String, active: Boolean) {
     Surface(
         shape = CircleShape,
         color = if (active) {
-            MaterialTheme.colorScheme.secondaryContainer
+            MaterialTheme.colorScheme.primaryContainer
         } else {
             MaterialTheme.colorScheme.surfaceContainer
         }
@@ -1151,7 +1353,7 @@ private fun StatusPill(label: String, active: Boolean) {
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = if (active) {
-                MaterialTheme.colorScheme.onSecondaryContainer
+                MaterialTheme.colorScheme.onPrimaryContainer
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
             },

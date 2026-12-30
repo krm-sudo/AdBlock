@@ -233,7 +233,14 @@ class AdBlockAdbManager private constructor(
         }
     }
 
-    private suspend fun ensureConnected(): Result<Unit> = withContext(Dispatchers.IO) {
+    fun closeSession() {
+        runCatching { disconnect() }
+    }
+
+    private suspend fun ensureConnected(forceReconnect: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!forceReconnect && isConnected) {
+            return@withContext Result.success(Unit)
+        }
         // 1. Try native TLS auto-discovery first
         val autoOk = try {
             runCatching { disconnect() }
@@ -277,14 +284,7 @@ class AdBlockAdbManager private constructor(
     }
 
     suspend fun runShell(commands: List<String>): Result<String> = withContext(Dispatchers.IO) {
-        val conn = ensureConnected()
-        if (conn.isFailure) {
-            return@withContext Result.failure(conn.exceptionOrNull() ?: IllegalStateException("Gagal terhubung"))
-        }
-
         val marker = "__ADBLOCK_DONE__"
-        // Split marker with shell quotes so interactive PTY echo of the input command
-        // NEVER prematurely matches `marker` before commands finish executing!
         val script = buildString {
             append("stty -echo 2>/dev/null\n")
             commands.forEach { cmd ->
@@ -295,40 +295,51 @@ class AdBlockAdbManager private constructor(
             append("exit\n")
         }
 
-        // Always use short "shell:" (6 bytes) to avoid libadb-android 3.1.1 104-byte BufferOverflowException
-        var stream: io.github.muntashirakon.adb.AdbStream? = null
-        try {
-            stream = openStream("shell:")
-            val out = stream.openOutputStream()
-            out.write(script.toByteArray(Charsets.UTF_8))
-            out.flush()
-
-            val inp = stream.openInputStream()
-            val buf = ByteArray(4096)
-            val collected = StringBuilder()
-            val deadline = System.currentTimeMillis() + 8000L
-
-            while (System.currentTimeMillis() < deadline) {
-                val avail = runCatching { inp.available() }.getOrDefault(0)
-                if (avail > 0) {
-                    val read = inp.read(buf, 0, minOf(avail, buf.size))
-                    if (read <= 0) break
-                    collected.append(String(buf, 0, read, Charsets.UTF_8))
-                    if (collected.contains(marker)) break
-                } else {
-                    delay(80L)
-                }
+        // Reuse existing ADB connection so Android doesn't spam "Wireless debugging connected" on every toggle.
+        // If the cached socket went stale, transparently reconnect once.
+        for (attempt in 1..2) {
+            val conn = ensureConnected(forceReconnect = (attempt == 2))
+            if (conn.isFailure) {
+                return@withContext Result.failure(conn.exceptionOrNull() ?: IllegalStateException("Gagal terhubung"))
             }
 
-            val clean = collected.toString().substringBefore(marker).trim()
-            Result.success(clean)
-        } catch (t: Throwable) {
-            Log.w("AdBlockAdb", "runShell failed", t)
-            Result.failure(IllegalStateException("Gagal menjalankan perintah ADB"))
-        } finally {
-            runCatching { stream?.close() }
-            runCatching { disconnect() }
+            var stream: io.github.muntashirakon.adb.AdbStream? = null
+            try {
+                stream = openStream("shell:")
+                val out = stream.openOutputStream()
+                out.write(script.toByteArray(Charsets.UTF_8))
+                out.flush()
+
+                val inp = stream.openInputStream()
+                val buf = ByteArray(4096)
+                val collected = StringBuilder()
+                val deadline = System.currentTimeMillis() + 8000L
+
+                while (System.currentTimeMillis() < deadline) {
+                    val avail = runCatching { inp.available() }.getOrDefault(0)
+                    if (avail > 0) {
+                        val read = inp.read(buf, 0, minOf(avail, buf.size))
+                        if (read <= 0) break
+                        collected.append(String(buf, 0, read, Charsets.UTF_8))
+                        if (collected.contains(marker)) break
+                    } else {
+                        delay(60L)
+                    }
+                }
+
+                val clean = collected.toString().substringBefore(marker).trim()
+                return@withContext Result.success(clean)
+            } catch (t: Throwable) {
+                Log.w("AdBlockAdb", "runShell attempt $attempt failed", t)
+                runCatching { disconnect() }
+                if (attempt == 2) {
+                    return@withContext Result.failure(IllegalStateException("Gagal menjalankan perintah ADB"))
+                }
+            } finally {
+                runCatching { stream?.close() }
+            }
         }
+        Result.failure(IllegalStateException("Gagal menjalankan perintah ADB"))
     }
 
     fun isDeveloperOptionsEnabled(): Boolean {
@@ -374,22 +385,33 @@ class AdBlockAdbManager private constructor(
         return runShell(cmds).map { Unit }
     }
 
+    private fun buildBlockCommand(pkg: String): String {
+        // 3-tier blocker:
+        // 1. pm disable-user --user 0
+        // 2. pm uninstall -k --user 0 (reversible via install-existing)
+        // 3. pm suspend --user 0 + appops background block (works on MIUI 14 / HyperOS protected packages like com.miui.analytics)
+        return "((pm disable-user --user 0 $pkg 2>&1 | grep -qi 'disabled') || " +
+            "(pm uninstall -k --user 0 $pkg 2>&1 | grep -qi 'Success') || " +
+            "((pm suspend --user 0 $pkg 2>&1 | grep -qi 'true') && { " +
+            "cmd appops set $pkg RUN_IN_BACKGROUND ignore >/dev/null 2>&1; " +
+            "cmd appops set $pkg RUN_ANY_IN_BACKGROUND ignore >/dev/null 2>&1; true; })) && " +
+            "echo \"__O\"\"K__\" || echo \"__FA\"\"IL__\""
+    }
+
+    private fun buildRestoreCommand(pkg: String): String {
+        return "cmd package install-existing $pkg >/dev/null 2>&1; " +
+            "pm unsuspend --user 0 $pkg >/dev/null 2>&1; " +
+            "pm enable $pkg >/dev/null 2>&1; " +
+            "cmd appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
+            "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; " +
+            "echo \"__O\"\"K__\""
+    }
+
     suspend fun setPackageDisabled(packageName: String, disabled: Boolean): Result<Unit> {
-        val cmd = if (disabled) {
-            // Try pm disable-user first; on MIUI/HyperOS protected adware (e.g. com.miui.analytics),
-            // Shell gets SecurityException, so automatically fall back to reversible pm uninstall -k --user 0.
-            "(pm disable-user --user 0 $packageName 2>&1 || pm uninstall -k --user 0 $packageName 2>&1) && echo \"__O\"\"K__\" || echo \"__FA\"\"IL__\""
-        } else {
-            // Reversibly restore BOTH pm uninstall -k --user 0 and pm disable-user packages
-            "cmd package install-existing $packageName >/dev/null 2>&1; pm enable $packageName 2>&1 && echo \"__O\"\"K__\" || echo \"__FA\"\"IL__\""
-        }
+        val cmd = if (disabled) buildBlockCommand(packageName) else buildRestoreCommand(packageName)
         return runShell(listOf(cmd)).mapCatching { out ->
-            val ok = out.contains("__OK__") ||
-                out.contains("Success", ignoreCase = true) ||
-                out.contains("new state: disabled", ignoreCase = true) ||
-                out.contains("new state: enabled", ignoreCase = true)
-            if (!ok) {
-                throw IllegalStateException("Sistem menolak perubahan paket ini")
+            if (!out.contains("__OK__")) {
+                throw IllegalStateException("Sistem mengunci paket ini")
             }
         }
     }
@@ -400,7 +422,7 @@ class AdBlockAdbManager private constructor(
             "settings put global private_dns_specifier ${AdBlockCatalog.PRIVATE_DNS_HOST}"
         )
         packages.forEach { pkg ->
-            cmds.add("pm disable-user --user 0 $pkg >/dev/null 2>&1 || pm uninstall -k --user 0 $pkg >/dev/null 2>&1")
+            cmds.add(buildBlockCommand(pkg))
         }
         return runShell(cmds).map { Unit }
     }
@@ -411,7 +433,7 @@ class AdBlockAdbManager private constructor(
             "settings delete global private_dns_specifier"
         )
         packages.forEach { pkg ->
-            cmds.add("cmd package install-existing $pkg >/dev/null 2>&1; pm enable $pkg >/dev/null 2>&1")
+            cmds.add(buildRestoreCommand(pkg))
         }
         return runShell(cmds).map { Unit }
     }

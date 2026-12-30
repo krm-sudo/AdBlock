@@ -132,8 +132,9 @@ object AdBlockCatalog {
                 pm.getApplicationInfo(pkg.packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES)
             }.getOrNull()
             val present = anyInfo != null
+            val isSuspended = activeInfo != null && (activeInfo.flags and ApplicationInfo.FLAG_SUSPENDED) != 0
             val blocked = disabledSnapshot.contains(pkg.packageName) ||
-                (activeInfo != null && !activeInfo.enabled) ||
+                (activeInfo != null && (!activeInfo.enabled || isSuspended)) ||
                 (activeInfo == null && anyInfo != null)
             pkg.copy(installed = present, disabled = blocked)
         }

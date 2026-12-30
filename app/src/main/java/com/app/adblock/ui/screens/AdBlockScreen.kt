@@ -207,7 +207,9 @@ fun AdBlockScreen(
     // Auto-detect when user returns from Developer Options after flipping Wireless Debugging ON
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
+            if (event == Lifecycle.Event.ON_STOP) {
+                adb.closeSession()
+            } else if (event == Lifecycle.Event.ON_RESUME) {
                 refreshLocalState()
                 val readyNow = adb.state.value.paired && adb.isWirelessDebuggingEnabled()
                 if (readyNow && pendingActionAfterReady != null) {
